@@ -53,12 +53,24 @@ jobs:
             -e TELEGRAM_LOCAL=1 aiogram/telegram-bot-api:latest
           docker run -d --name pot -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider
           sleep 10
+      - name: Check Telegram API (diagnostics)
+        run: |
+          docker ps -a --filter name=tgapi --format "tgapi container: {{.Status}}" || true
+          echo "--- tgapi log ---"
+          docker logs tgapi 2>&1 | tail -n 15 || true
+          echo "--- getMe through local server ---"
+          curl -s --max-time 25 "http://127.0.0.1:8081/bot${BOT_TOKEN}/getMe" || echo "NO ANSWER from local server"
+          echo
       - name: Run bot
         run: |
           export PROXY_URL="${PROXY_URL:-$WARP_PROXY}"
           # output goes to a file, NOT to the (public) Actions log: it may contain users' links
           (while true; do sleep 180; bash scripts/state.sh save || true; done) &
+          START=$(date +%s)
           timeout 345m python -m bot.main > /tmp/bot.log 2>&1 || true
+          if [ $(( $(date +%s) - START )) -lt 300 ]; then
+            echo "Bot stopped early. Last log lines:"; tail -n 30 /tmp/bot.log
+          fi
       - name: Save state
         if: always()
         run: bash scripts/state.sh save
