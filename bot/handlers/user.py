@@ -18,6 +18,10 @@ sem = asyncio.Semaphore(config.MAX_CONCURRENT)
 inflight: set = set()
 
 
+def _fs(path):
+    return FSInputFile(path, chunk_size=1 << 20)   # 1 MB read chunks (default 64 KB is slow for big files)
+
+
 def fmt_dur(s):
     if not s:
         return ""
@@ -93,16 +97,16 @@ async def send_photos(bot: Bot, chat_id, url, platform, status) -> bool:
             chunk = imgs[i:i + 10]
             try:
                 if len(chunk) == 1:
-                    await bot.send_photo(chat_id, FSInputFile(chunk[0]))
+                    await bot.send_photo(chat_id, _fs(chunk[0]))
                 else:
                     await bot.send_media_group(
-                        chat_id, [InputMediaPhoto(media=FSInputFile(f)) for f in chunk])
+                        chat_id, [InputMediaPhoto(media=_fs(f)) for f in chunk])
             except Exception:
                 log.warning("send photo failed, sending as documents", exc_info=True)
                 for f in chunk:
-                    await bot.send_document(chat_id, FSInputFile(f))
+                    await bot.send_document(chat_id, _fs(f))
         for f in vids:
-            await _send(bot, chat_id, "video", FSInputFile(f), f)
+            await _send(bot, chat_id, "video", _fs(f), f)
         await db.add_download(chat_id, platform, url, "photo", "ok")
         try:
             await status.delete()
@@ -254,14 +258,14 @@ async def on_pick(cb: CallbackQuery, bot: Bot):
                 return
             limit = config.upload_limit_bytes()
             if size <= limit:
-                msg = await _send(bot, chat_id, kind, FSInputFile(path), path)
+                msg = await _send(bot, chat_id, kind, _fs(path), path)
                 fid = (msg.video or msg.audio or msg.document).file_id
                 await db.cache_put(cache_key, fid, kind)
             elif kind == "video":
                 await status.edit_text("✂️ Файл большой, отправляю частями…")
                 parts = await dl.split(path, limit)
                 for i, part in enumerate(parts, 1):
-                    await _send(bot, chat_id, "video", FSInputFile(part), part,
+                    await _send(bot, chat_id, "video", _fs(part), part,
                                 caption=f"Часть {i}/{len(parts)}")
             else:
                 await status.edit_text(texts.ERR_BIG)
