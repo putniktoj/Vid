@@ -22,6 +22,10 @@ jobs:
       LOCAL_API_URL: http://127.0.0.1:8081
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL" 2>/dev/null || true
+          df -h / | tail -1
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip }
       - uses: denoland/setup-deno@v2   # JS runtime that yt-dlp needs for YouTube
@@ -65,12 +69,26 @@ jobs:
         run: |
           export PROXY_URL="${PROXY_URL:-$WARP_PROXY}"
           # output goes to a file, NOT to the (public) Actions log: it may contain users' links
+          # save the database every 3 minutes
           (while true; do sleep 180; bash scripts/state.sh save || true; done) &
-          START=$(date +%s)
-          timeout 345m python -m bot.main > /tmp/bot.log 2>&1 || true
-          if [ $(( $(date +%s) - START )) -lt 300 ]; then
-            echo "Bot stopped early. Last log lines:"; tail -n 30 /tmp/bot.log
-          fi
+          # every 5 minutes: log disk/memory and delete old media kept by the local Bot API server
+          (while true; do
+             sleep 300
+             { date -u +%T; df -h / | tail -1; free -m | sed -n 2p; } >> /tmp/res.log
+             docker exec tgapi sh -c 'find /var/lib/telegram-bot-api -type f -mmin +10 \( -name "*.mp4" -o -name "*.mov" -o -name "*.webm" -o -name "*.mkv" -o -name "*.mp3" -o -name "*.m4a" -o -name "*.jpg" -o -name "*.png" -o -name "*.webp" \) -delete' 2>/dev/null || true
+           done) &
+          # run until the time limit; if the bot crashes, start it again instead of ending the job
+          END=$(( $(date +%s) + 345*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            timeout $(( END - $(date +%s) )) python -m bot.main >> /tmp/bot.log 2>&1 || true
+            if [ "$(date +%s)" -lt "$END" ]; then
+              echo "bot exited at $(date -u +%T), restarting in 5s"
+              sleep 5
+            fi
+          done
+          echo "--- resources ---"; tail -n 8 /tmp/res.log || true
+          echo "--- bot log tail (links masked) ---"
+          tail -n 25 /tmp/bot.log | sed -E 's#https?://[^ ]+#<url>#g' || true
       - name: Save state
         if: always()
         run: bash scripts/state.sh save
