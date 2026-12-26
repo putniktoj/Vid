@@ -1,0 +1,64 @@
+name: Run bot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"   # keeps a next run queued; also revives the bot after a crash
+concurrency:
+  group: bot-runner
+  cancel-in-progress: false  # new run waits for the old one to finish (no double polling)
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      ADMIN_TELEGRAM_ID: ${{ secrets.ADMIN_TELEGRAM_ID }}
+      STATE_KEY: ${{ secrets.STATE_KEY }}
+      COOKIES_B64: ${{ secrets.COOKIES_B64 }}
+      PROXY_URL: ${{ secrets.PROXY_URL }}
+      GH_TOKEN: ${{ github.token }}
+      LOCAL_API_URL: http://127.0.0.1:8081
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - uses: denoland/setup-deno@v2   # JS runtime that yt-dlp needs for YouTube
+        with: { deno-version: v2.x }
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -r requirements.txt
+          pip install -U --pre "yt-dlp[default,curl-cffi]"   # nightly: YouTube fixes arrive here first
+      - name: Restore state
+        run: bash scripts/state.sh restore
+      - name: Cloudflare WARP proxy (free, optional)
+        continue-on-error: true
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-warp
+          warp-cli --accept-tos registration new
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos connect
+          sleep 10
+          curl -s --max-time 20 -x socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"
+          echo "WARP_PROXY=socks5://127.0.0.1:40000" >> $GITHUB_ENV
+      - name: Start helper containers
+        run: |
+          docker run -d --name tgapi -p 8081:8081 \
+            -e TELEGRAM_API_ID=${{ secrets.TELEGRAM_API_ID }} \
+            -e TELEGRAM_API_HASH=${{ secrets.TELEGRAM_API_HASH }} \
+            -e TELEGRAM_LOCAL=1 aiogram/telegram-bot-api:latest
+          docker run -d --name pot -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider
+          sleep 10
+      - name: Run bot
+        run: |
+          export PROXY_URL="${PROXY_URL:-$WARP_PROXY}"
+          # output goes to a file, NOT to the (public) Actions log: it may contain users' links
+          (while true; do sleep 180; bash scripts/state.sh save || true; done) &
+          timeout 345m python -m bot.main > /tmp/bot.log 2>&1 || true
+      - name: Save state
+        if: always()
+        run: bash scripts/state.sh save
