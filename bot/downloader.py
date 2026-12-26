@@ -374,6 +374,14 @@ def video_id(url):
     return m.group(1)
 
 
+STATIC_PIPED = [
+    "https://pipedapi.kavin.rocks", "https://pipedapi-libre.kavin.rocks",
+    "https://piped-api.privacy.com.de", "https://pipedapi.adminforge.de", "https://api.piped.yt",
+    "https://pipedapi.drgns.space", "https://pipedapi.owo.si", "https://pipedapi.ducks.party",
+    "https://piped-api.codespace.cz", "https://pipedapi.reallyaweso.me",
+    "https://api.piped.private.coffee", "https://pipedapi.darkness.services",
+    "https://pipedapi.orangenet.cc", "https://pipedapi.leptons.xyz", "https://pipedapi.nosebs.ru",
+]
 _bases_cache = (0.0, [])
 _piped_cache = {}  # video id -> (timestamp, streams json)
 
@@ -389,8 +397,9 @@ async def _piped_bases(session):
         bases = [i["api_url"] for i in data if i.get("api_url")][:8]
     except Exception as e:
         log.warning("piped instance list failed: %s", e)
-    if "https://pipedapi.kavin.rocks" not in bases:
-        bases.append("https://pipedapi.kavin.rocks")
+    for b in STATIC_PIPED:                # built-in list: works even if the live list is down
+        if b not in bases:
+            bases.append(b)
     _bases_cache = (time.time(), bases)
     return bases
 
