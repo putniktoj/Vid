@@ -68,12 +68,12 @@ def detect(url: str):
     return None
 
 
-def _opts():
+def _opts(url=None):
     o = {"quiet": True, "no_warnings": True, "noplaylist": False,
          "socket_timeout": 15, "retries": 2, "extractor_retries": 1}
     if config.COOKIES_FILE and os.path.exists(config.COOKIES_FILE):
         o["cookiefile"] = config.COOKIES_FILE
-    if config.PROXY_URL:
+    if config.PROXY_URL and (url is None or detect(url) in ("youtube", "instagram")):
         o["proxy"] = config.PROXY_URL
     return o
 
@@ -99,7 +99,7 @@ def _attempts(url):
 def _extract(url):
     last = None
     for clients in _attempts(url):
-        o = _opts()
+        o = _opts(url)
         if detect(url) == "youtube":
             o["noplaylist"] = True
         if clients:
@@ -124,7 +124,7 @@ async def get_info(url):
     try:
         if yt:
             async with _yt_sem:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.4)
                 raw = await asyncio.get_running_loop().run_in_executor(None, _extract, url)
         else:
             raw = await asyncio.get_running_loop().run_in_executor(None, _extract, url)
@@ -199,7 +199,9 @@ def _download(url, kind, height, outdir, lang="o"):
 
 
 def _download_once(url, kind, height, outdir, clients, lang="o"):
-    o = _opts()
+    o = _opts(url)
+    o["concurrent_fragment_downloads"] = 8   # fetch DASH/HLS fragments in parallel
+    o["http_chunk_size"] = 10 * 1024 * 1024  # ranged chunks: avoids YouTube's single-stream throttling
     if clients:
         o["extractor_args"] = {"youtube": {"player_client": clients}}
     o.update({"noplaylist": True, "outtmpl": os.path.join(outdir, "%(title).80B.%(ext)s"),
@@ -242,7 +244,7 @@ async def download(url, kind, height, outdir, lang="o"):
     try:
         if yt:
             async with _yt_sem:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.4)
                 return await asyncio.get_running_loop().run_in_executor(
                     None, _download, url, kind, height, outdir, lang)
         return await asyncio.get_running_loop().run_in_executor(
@@ -291,7 +293,7 @@ def _gallery(url, outdir):
     cmd = ["gallery-dl", "-q", "-R", "1", "--http-timeout", "20", "-D", outdir, "--range", "1-10"]
     if config.COOKIES_FILE and os.path.exists(config.COOKIES_FILE):
         cmd += ["--cookies", config.COOKIES_FILE]
-    if config.PROXY_URL:
+    if config.PROXY_URL and detect(url) == "instagram":
         cmd += ["--proxy", config.PROXY_URL]
     cmd.append(url)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
@@ -464,13 +466,73 @@ async def piped_info(url):
             "ru_dub": any(_is_dub(a) and _is_ru(a) for a in d.get("audioStreams", []))}
 
 
-async def _fetch(session, url, path):
+CHUNK = 4 << 20   # 4 MB parts
+PARALLEL = 8      # parallel connections per file
+
+
+async def _fetch_single(session, url, path):
     async with session.get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=25)) as r:
         if r.status != 200:
             raise DownloadError(f"stream http {r.status}")
         with open(path, "wb") as f:
             async for chunk in r.content.iter_chunked(1 << 20):
                 f.write(chunk)
+
+
+async def _fetch_ranged(session, url, path, total):
+    with open(path, "wb") as f:
+        f.truncate(total)
+    f = open(path, "r+b")
+    sem = asyncio.Semaphore(PARALLEL)
+
+    async def part(start):
+        end = min(start + CHUNK, total) - 1
+        async with sem:
+            for attempt in range(3):
+                try:
+                    async with session.get(url, headers={"Range": f"bytes={start}-{end}"},
+                                           timeout=aiohttp.ClientTimeout(total=60, sock_read=20)) as r:
+                        if r.status != 206:
+                            raise DownloadError(f"range http {r.status}")
+                        data = await r.read()
+                    if len(data) != end - start + 1:
+                        raise DownloadError("short chunk")
+                    f.seek(start)
+                    f.write(data)
+                    return
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.3)
+
+    tasks = [asyncio.create_task(part(o)) for o in range(0, total, CHUNK)]
+    try:
+        await asyncio.gather(*tasks)
+    except Exception:
+        for t in tasks:
+            t.cancel()
+        raise
+    finally:
+        f.close()
+
+
+async def _fetch(session, url, path):
+    """Download one stream: many parallel ranged connections when the server allows, else one stream."""
+    total = None
+    try:
+        async with session.get(url, headers={"Range": "bytes=0-0"},
+                               timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 206:
+                total = int(r.headers.get("Content-Range", "").rsplit("/", 1)[-1])
+    except Exception:
+        total = None
+    if total and total > 2 * CHUNK:
+        try:
+            await _fetch_ranged(session, url, path, total)
+            return
+        except Exception as e:
+            log.warning("ranged download failed (%s), using single stream", str(e)[:100])
+    await _fetch_single(session, url, path)
     if os.path.getsize(path) == 0:
         raise DownloadError("empty stream")
 
@@ -527,8 +589,9 @@ async def _piped_download_from(d, kind, height, outdir, lang):
             if not auds:
                 raise DownloadError("piped: no audio to merge")
             vpath = os.path.join(outdir, "v.mp4")
-            await _fetch(s, max(cand, key=lambda v: v.get("bitrate", 0))["url"], vpath)
-            await _fetch(s, pick_audio(auds, lang)["url"], aud_path)
+            await asyncio.gather(
+                _fetch(s, max(cand, key=lambda v: v.get("bitrate", 0))["url"], vpath),
+                _fetch(s, pick_audio(auds, lang)["url"], aud_path))
             await _ffmpeg("-i", vpath, "-i", aud_path, "-c", "copy", "-movflags", "+faststart", out)
             os.remove(vpath)
             os.remove(aud_path)
