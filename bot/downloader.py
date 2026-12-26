@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from urllib.parse import urlparse
 
 import yt_dlp
@@ -38,6 +39,18 @@ def _blocked(msg: str) -> bool:
     return "confirm you" in m and "bot" in m or "http error 403" in m or "sign in to" in m
 
 
+_yt_blocked_until = 0.0
+
+
+def _mark_blocked():
+    global _yt_blocked_until
+    _yt_blocked_until = time.time() + 600
+
+
+def _yt_known_blocked():
+    return time.time() < _yt_blocked_until
+
+
 # at most 2 parallel YouTube jobs + short pause, to avoid hammering YouTube
 _yt_sem = asyncio.Semaphore(2)
 
@@ -57,7 +70,7 @@ def detect(url: str):
 
 def _opts():
     o = {"quiet": True, "no_warnings": True, "noplaylist": False,
-         "socket_timeout": 20, "retries": 3}
+         "socket_timeout": 15, "retries": 2, "extractor_retries": 1}
     if config.COOKIES_FILE and os.path.exists(config.COOKIES_FILE):
         o["cookiefile"] = config.COOKIES_FILE
     if config.PROXY_URL:
@@ -100,17 +113,27 @@ def _extract(url):
 
 
 async def get_info(url):
+    yt = detect(url) == "youtube"
+    tried_piped = False
+    if yt and _yt_known_blocked():   # yt-dlp was blocked a moment ago: go straight to the fallback
+        tried_piped = True
+        try:
+            return await piped_info(url)
+        except Exception as pe:
+            log.warning("piped fallback (info) failed: %s", str(pe)[:200])
     try:
-        if detect(url) == "youtube":
+        if yt:
             async with _yt_sem:
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.0)
                 raw = await asyncio.get_running_loop().run_in_executor(None, _extract, url)
         else:
             raw = await asyncio.get_running_loop().run_in_executor(None, _extract, url)
     except Exception as e:
         msg = ANSI.sub("", str(e))[:300]
         log.warning("extract failed %s: %s", url, msg)
-        if detect(url) == "youtube":
+        if yt and _blocked(msg):
+            _mark_blocked()
+        if yt and not tried_piped:
             try:
                 return await piped_info(url)
             except Exception as pe:
@@ -208,17 +231,27 @@ def _download_once(url, kind, height, outdir, clients, lang="o"):
 
 
 async def download(url, kind, height, outdir, lang="o"):
+    yt = detect(url) == "youtube"
+    tried_piped = False
+    if yt and _yt_known_blocked():
+        tried_piped = True
+        try:
+            return await piped_download(url, kind, height, outdir, lang)
+        except Exception as pe:
+            log.warning("piped fallback (download) failed: %s", str(pe)[:200])
     try:
-        if detect(url) == "youtube":
+        if yt:
             async with _yt_sem:
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.0)
                 return await asyncio.get_running_loop().run_in_executor(
                     None, _download, url, kind, height, outdir, lang)
         return await asyncio.get_running_loop().run_in_executor(
             None, _download, url, kind, height, outdir, lang)
     except Exception as e:
         msg = ANSI.sub("", str(e))[:300]
-        if detect(url) == "youtube":
+        if yt and _blocked(msg):
+            _mark_blocked()
+        if yt and not tried_piped:
             try:
                 return await piped_download(url, kind, height, outdir, lang)
             except Exception as pe:
@@ -339,33 +372,58 @@ def video_id(url):
     return m.group(1)
 
 
+_bases_cache = (0.0, [])
+_piped_cache = {}  # video id -> (timestamp, streams json)
+
+
 async def _piped_bases(session):
+    global _bases_cache
+    if time.time() - _bases_cache[0] < 600 and _bases_cache[1]:
+        return _bases_cache[1]
     bases = []
     try:
-        async with session.get(PIPED_LIST_URL, timeout=aiohttp.ClientTimeout(total=10)) as r:
+        async with session.get(PIPED_LIST_URL, timeout=aiohttp.ClientTimeout(total=6)) as r:
             data = await r.json(content_type=None)
         bases = [i["api_url"] for i in data if i.get("api_url")][:8]
     except Exception as e:
         log.warning("piped instance list failed: %s", e)
     if "https://pipedapi.kavin.rocks" not in bases:
         bases.append("https://pipedapi.kavin.rocks")
+    _bases_cache = (time.time(), bases)
     return bases
 
 
-async def piped_streams(vid):
+async def _piped_try(session, base, vid):
+    async with session.get(f"{base.rstrip('/')}/streams/{vid}",
+                           timeout=aiohttp.ClientTimeout(total=8)) as r:
+        if r.status != 200:
+            raise DownloadError(f"http {r.status}")
+        d = await r.json(content_type=None)
+    if not (d.get("videoStreams") or d.get("audioStreams")):
+        raise DownloadError("empty")
+    d["_base"] = base
+    return d
+
+
+async def piped_streams(vid, exclude=()):
+    """Ask all Piped instances at once and take the first good answer (cached for 10 min)."""
+    c = _piped_cache.get(vid)
+    if c and time.time() - c[0] < 600 and c[1]["_base"] not in exclude:
+        return c[1]
     async with aiohttp.ClientSession() as s:
-        for base in await _piped_bases(s):
-            try:
-                async with s.get(f"{base.rstrip('/')}/streams/{vid}",
-                                 timeout=aiohttp.ClientTimeout(total=15)) as r:
-                    if r.status != 200:
-                        continue
-                    d = await r.json(content_type=None)
-                if d.get("videoStreams") or d.get("audioStreams"):
-                    d["_base"] = base
-                    return d
-            except Exception as e:
-                log.warning("piped %s failed: %s", base, str(e)[:100])
+        bases = [b for b in await _piped_bases(s) if b not in exclude]
+        tasks = [asyncio.create_task(_piped_try(s, b, vid)) for b in bases]
+        try:
+            for fut in asyncio.as_completed(tasks):
+                try:
+                    d = await fut
+                except Exception:
+                    continue
+                _piped_cache[vid] = (time.time(), d)
+                return d
+        finally:
+            for t in tasks:
+                t.cancel()
     raise DownloadError("piped: no working instance")
 
 
@@ -407,7 +465,7 @@ async def piped_info(url):
 
 
 async def _fetch(session, url, path):
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=60)) as r:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=None, sock_read=25)) as r:
         if r.status != 200:
             raise DownloadError(f"stream http {r.status}")
         with open(path, "wb") as f:
@@ -427,7 +485,20 @@ async def _ffmpeg(*args):
 
 
 async def piped_download(url, kind, height, outdir, lang="o"):
-    d = await piped_streams(video_id(url))
+    vid, exclude, last = video_id(url), set(), None
+    for _ in range(3):
+        d = await piped_streams(vid, exclude)
+        try:
+            return await _piped_download_from(d, kind, height, outdir, lang)
+        except Exception as e:
+            last = e
+            exclude.add(d["_base"])
+            _piped_cache.pop(vid, None)
+            log.warning("piped %s failed, trying another: %s", d["_base"], str(e)[:150])
+    raise last
+
+
+async def _piped_download_from(d, kind, height, outdir, lang):
     name = re.sub(r'[\\/:*?"<>|]+', " ", d.get("title") or "video").strip()[:80] or "video"
     all_auds = d.get("audioStreams", [])
     auds = [a for a in all_auds if str(a.get("mimeType", "")).startswith("audio/mp4")] or all_auds
