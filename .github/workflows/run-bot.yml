@@ -2,12 +2,13 @@ name: Run bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/15 * * * *"   # keeps a next run queued; also revives the bot after a crash
+    - cron: "23 */6 * * *"   # safety net only (restarts the bot if the chain ever breaks)
 concurrency:
   group: bot-runner
   cancel-in-progress: false  # new run waits for the old one to finish (no double polling)
 permissions:
   contents: write
+  actions: write   # lets the last step start the next run
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -92,3 +93,6 @@ jobs:
       - name: Save state
         if: always()
         run: bash scripts/state.sh save
+      - name: Start next run
+        if: always()
+        run: gh workflow run run-bot.yml --repo "$GITHUB_REPOSITORY" --ref "${{ github.ref_name }}" || true
