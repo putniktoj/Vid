@@ -93,6 +93,8 @@ async def send_photos(bot: Bot, chat_id, url, platform, status) -> bool:
         vids = [f for f in files if f.lower().endswith((".mp4", ".mov", ".webm"))]
         if not imgs and not vids:
             return False
+        imgs = [await dl.photo_friendly(f) for f in imgs]
+        vids = [await dl.ios_friendly(f) for f in vids]
         for i in range(0, len(imgs), 10):
             chunk = imgs[i:i + 10]
             try:
@@ -239,7 +241,7 @@ async def on_pick(cb: CallbackQuery, bot: Bot):
     await cb.answer()
     url, platform = req["url"], dl.detect(req["url"])
     chat_id = cb.message.chat.id
-    cache_key = f"v3|{url}|{kind}|{height}|{lang}"
+    cache_key = f"v4|{url}|{kind}|{height}|{lang}"
     status = await bot.send_message(chat_id, "⏳ Подготавливаю файл…")
     tmp = tempfile.mkdtemp(dir=_tmp())
     try:
@@ -251,6 +253,8 @@ async def on_pick(cb: CallbackQuery, bot: Bot):
                 await status.edit_text("📥 Загружаю…" if kind == "audio" else "📥 Загружаю видео…")
                 timeout = await db.get_int("download_timeout_s")
                 path = await asyncio.wait_for(dl.download(url, kind, height, tmp, lang), timeout)
+                if kind == "video":
+                    path = await dl.ios_friendly(path)   # so "Save to gallery" works on iPhone
             size = os.path.getsize(path)
             if size > await db.get_int("max_file_mb") * 1024 * 1024:
                 await status.edit_text(texts.ERR_BIG)
