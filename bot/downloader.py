@@ -165,7 +165,10 @@ def summarize(info):
                     "ru_dub": False}
         info = {**vids[0], "uploader": vids[0].get("uploader") or info.get("uploader")}
     fmts = info.get("formats") or []
-    heights = sorted({f["height"] for f in fmts if _is_video(f) and f["height"] >= 144})
+    all_h = {f["height"] for f in fmts if _is_video(f) and f["height"] >= 144}
+    avc_h = {f["height"] for f in fmts if _is_video(f) and f["height"] >= 144
+             and str(f.get("vcodec") or "").lower().startswith(("avc1", "h264"))}
+    heights = sorted(avc_h or all_h)   # only heights we can deliver as iPhone-saveable H.264
     photos = []
     if not heights:
         p = _photo(info)
@@ -213,10 +216,13 @@ def _download_once(url, kind, height, outdir, clients, lang="o"):
     else:
         h = int(height)
         if lang == "r":  # strict: never silently fall back to the original track
-            o["format"] = (f"bv*[height<={h}][ext=mp4]+ba[language^=ru][ext=m4a]/"
+            o["format"] = (f"bv*[height<={h}][vcodec^=avc1][ext=mp4]+ba[language^=ru][ext=m4a]/"
+                           f"bv*[height<={h}][ext=mp4]+ba[language^=ru][ext=m4a]/"
                            f"bv*[height<={h}]+ba[language^=ru]")
         else:
-            o["format"] = (f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+            o["format"] = (f"bv*[height<={h}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                           f"bv*[height<={h}][vcodec^=avc1]+ba/"
+                           f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/"
                            f"b[height<={h}]/b")
         o["merge_output_format"] = "mp4"
     with yt_dlp.YoutubeDL(o) as y:
@@ -464,9 +470,25 @@ def _is_mp4(v):
     return str(v.get("mimeType", "")).startswith("video/mp4") and (v.get("height") or 0) >= 144
 
 
+def _is_avc(v):
+    t = (str(v.get("codec") or "") + " " + str(v.get("mimeType") or "")).lower()
+    return "avc1" in t or "h264" in t
+
+
+def select_video(streams, height):
+    """Streams of the best height <= requested, H.264 preferred (iOS can save only H.264 reliably)."""
+    vids = [v for v in streams if _is_mp4(v) and v["height"] <= int(height)]
+    vids = [v for v in vids if _is_avc(v)] or vids
+    if not vids:
+        raise DownloadError("piped: no video stream")
+    best_h = max(v["height"] for v in vids)
+    return [v for v in vids if v["height"] == best_h]
+
+
 async def piped_info(url):
     d = await piped_streams(video_id(url))
-    heights = sorted({v["height"] for v in d.get("videoStreams", []) if _is_mp4(v)})
+    mp4 = [v for v in d.get("videoStreams", []) if _is_mp4(v)]
+    heights = sorted({v["height"] for v in ([v for v in mp4 if _is_avc(v)] or mp4)})
     if not heights:
         raise DownloadError("piped: no mp4 streams")
     return {"title": d.get("title") or "", "uploader": d.get("uploader") or "",
@@ -585,11 +607,7 @@ async def _piped_download_from(d, kind, height, outdir, lang):
             await _ffmpeg("-i", aud_path, "-vn", "-b:a", "192k", out)
             os.remove(aud_path)
             return out
-        vids = [v for v in d.get("videoStreams", []) if _is_mp4(v) and v["height"] <= int(height)]
-        if not vids:
-            raise DownloadError("piped: no video stream")
-        best_h = max(v["height"] for v in vids)
-        cand = [v for v in vids if v["height"] == best_h]
+        cand = select_video(d.get("videoStreams", []), height)
         combined = [v for v in cand if not v.get("videoOnly")]
         out = os.path.join(outdir, name + ".mp4")
         if combined:
@@ -638,3 +656,73 @@ def probe_video(path):
         return w, h, int(float((d.get("format") or {}).get("duration") or 0))
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# "Save to gallery" on iPhone needs: H.264 + AAC, yuv420p, regular (non-fragmented) MP4 with the
+# index at the start. Anything else is remuxed (fast) or re-encoded (only if really necessary).
+# ---------------------------------------------------------------------------
+def _streams(path):
+    import json
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name,pix_fmt,width,height", "-of", "json", path],
+                       capture_output=True, text=True, timeout=60)
+    return json.loads(r.stdout).get("streams", [])
+
+
+def make_ios_friendly(path):
+    try:
+        st = _streams(path)
+        v = next((x for x in st if x.get("codec_type") == "video"), None)
+        a = next((x for x in st if x.get("codec_type") == "audio"), None)
+        if not v:
+            return path
+        ok_v = v.get("codec_name") == "h264" and v.get("pix_fmt") in ("yuv420p", "yuvj420p")
+        ok_a = a is None or a.get("codec_name") == "aac"
+        out = os.path.splitext(path)[0] + "_ios.mp4"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0"]
+        if a:
+            cmd += ["-map", "0:a:0"]
+        cmd += ["-c:v", "copy"] if ok_v else ["-c:v", "libx264", "-preset", "veryfast",
+                                               "-crf", "23", "-pix_fmt", "yuv420p"]
+        if a:
+            cmd += ["-c:a", "copy"] if ok_a else ["-c:a", "aac", "-b:a", "160k"]
+        cmd += ["-movflags", "+faststart", out]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=3600)
+        if os.path.getsize(out) == 0:
+            raise DownloadError("empty result")
+        if os.path.abspath(out) != os.path.abspath(path):
+            os.remove(path)
+        return out
+    except Exception as e:
+        log.warning("ios_friendly failed, sending original: %s", str(e)[:200])
+        return path
+
+
+def make_photo_friendly(path):
+    """Telegram sends a photo as a real photo (and the gallery can save it) only for sane JPEG/PNG."""
+    try:
+        ext = os.path.splitext(path)[1].lower()
+        st = next((x for x in _streams(path) if x.get("codec_type") == "video"), {})
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        size = os.path.getsize(path)
+        need = (ext not in (".jpg", ".jpeg", ".png") or size > 9 * 1024 * 1024
+                or w + h > 9500 or (min(w, h) and max(w, h) / min(w, h) > 18))
+        if not need:
+            return path
+        out = os.path.splitext(path)[0] + "_tg.jpg"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-frames:v", "1", "-vf",
+                        "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease",
+                        "-q:v", "2", out], check=True, capture_output=True, timeout=120)
+        return out
+    except Exception as e:
+        log.warning("photo_friendly failed, sending original: %s", str(e)[:200])
+        return path
+
+
+async def ios_friendly(path):
+    return await asyncio.get_running_loop().run_in_executor(None, make_ios_friendly, path)
+
+
+async def photo_friendly(path):
+    return await asyncio.get_running_loop().run_in_executor(None, make_photo_friendly, path)
